@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/andres-erbsen/clock"
 	"github.com/go-jose/go-jose/v4"
@@ -40,6 +42,18 @@ const (
 	// DefaultWITSVIDTTL is the TTL given to WIT-SVIDs if a different TTL is
 	// not provided in the signing request.
 	DefaultWITSVIDTTL = time.Hour
+
+	// DefaultWAGTTL is the TTL given to Workload Authorization Grants (WAGs)
+	// if a different TTL is not provided in the signing request.
+	DefaultWAGTTL = time.Minute * 5
+
+	// WAGType is the value of the "typ" JOSE header of Workload
+	// Authorization Grants (WAGs).
+	WAGType = "oauth-wag+jwt"
+
+	// MaxWAGNicknameLength is the maximum length, in characters, of the
+	// nickname claim of a WAG.
+	MaxWAGNicknameLength = 64
 
 	// NotBeforeCushion is how much of a cushion to subtract from the current
 	// time when determining the notBefore field of certificates to account
@@ -120,6 +134,19 @@ type WorkloadWITSVIDParams struct {
 	ExpirationCap time.Time
 }
 
+type WorkloadWAGParams struct {
+	SPIFFEID spiffeid.ID
+	// Audience is the issuer identifier of the authorization server the
+	// grant is intended for.
+	Audience string
+	// Scope is the optional list of scopes asserted for the request.
+	Scope []string
+	// Nickname is an optional human-readable nickname for the workload.
+	Nickname      string
+	TTL           time.Duration
+	ExpirationCap time.Time
+}
+
 type Config struct {
 	TrustDomain         spiffeid.TrustDomain
 	Clock               clock.Clock
@@ -131,6 +158,8 @@ type Config struct {
 	JWTIssuer           string
 	WITSVIDTTL          time.Duration
 	WITIssuer           string
+	WAGTTL              time.Duration
+	WAGIssuer           string
 	AgentSVIDTTL        time.Duration
 	CredentialComposers []credentialcomposer.CredentialComposer
 	NewSerialNumber     func() (*big.Int, error)
@@ -168,6 +197,9 @@ func NewBuilder(config Config) (*Builder, error) {
 	}
 	if config.WITSVIDTTL == 0 {
 		config.WITSVIDTTL = DefaultWITSVIDTTL
+	}
+	if config.WAGTTL == 0 {
+		config.WAGTTL = DefaultWAGTTL
 	}
 	if config.AgentSVIDTTL == 0 {
 		// config.X509SVIDTTL should be initialized by the code above and
@@ -358,11 +390,11 @@ func (b *Builder) BuildWorkloadJWTSVIDClaims(ctx context.Context, params Workloa
 	}
 
 	if params.IncludeJTI {
-		jtiBytes, err := uuid.NewV4()
+		jti, err := newJTI()
 		if err != nil {
-			return nil, fmt.Errorf("failed to generate jti: %w", err)
+			return nil, err
 		}
-		attributes.Claims["jti"] = base64.RawURLEncoding.EncodeToString(jtiBytes[:])
+		attributes.Claims["jti"] = jti
 	}
 	if b.config.JWTIssuer != "" {
 		attributes.Claims["iss"] = b.config.JWTIssuer
@@ -420,6 +452,89 @@ func (b *Builder) BuildWorkloadWITSVIDClaims(ctx context.Context, params Workloa
 	}
 
 	return claims, nil
+}
+
+func (b *Builder) BuildWorkloadWAGClaims(_ context.Context, params WorkloadWAGParams) (map[string]any, error) {
+	if params.SPIFFEID.IsZero() {
+		return nil, errors.New("invalid WAG ID: cannot be empty")
+	}
+	if err := api.VerifyTrustDomainMemberID(b.config.TrustDomain, params.SPIFFEID); err != nil {
+		return nil, fmt.Errorf("invalid WAG ID: %w", err)
+	}
+	if params.Audience == "" {
+		return nil, errors.New("invalid WAG audience: cannot be empty")
+	}
+	if b.config.WAGIssuer == "" {
+		return nil, errors.New("invalid WAG issuer: cannot be empty")
+	}
+	for _, scope := range params.Scope {
+		if !isValidScopeToken(scope) {
+			return nil, fmt.Errorf("invalid WAG scope %q", scope)
+		}
+	}
+	if utf8.RuneCountInString(params.Nickname) > MaxWAGNicknameLength {
+		return nil, fmt.Errorf("invalid WAG nickname: cannot be longer than %d characters", MaxWAGNicknameLength)
+	}
+
+	ttl := params.TTL
+	if ttl <= 0 {
+		ttl = b.config.WAGTTL
+	}
+
+	now := b.config.Clock.Now()
+	_, expiresAt := computeCappedLifetime(b.config.Clock, ttl, params.ExpirationCap)
+
+	jti, err := newJTI()
+	if err != nil {
+		return nil, err
+	}
+
+	claims := map[string]any{
+		"iss": b.config.WAGIssuer,
+		"sub": params.SPIFFEID.String(),
+		"aud": params.Audience,
+		"exp": jwt.NewNumericDate(expiresAt),
+		"iat": jwt.NewNumericDate(now),
+		"jti": jti,
+	}
+	if len(params.Scope) > 0 {
+		claims["scope"] = strings.Join(params.Scope, " ")
+	}
+	if params.Nickname != "" {
+		claims["nickname"] = params.Nickname
+	}
+
+	return claims, nil
+}
+
+// newJTI returns a new unique JWT ID.
+func newJTI() (string, error) {
+	jtiBytes, err := uuid.NewV4()
+	if err != nil {
+		return "", fmt.Errorf("failed to generate jti: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(jtiBytes[:]), nil
+}
+
+// isValidScopeToken reports whether the given value is a valid OAuth scope
+// token as defined in RFC 6749, section 3.3.
+func isValidScopeToken(scope string) bool {
+	if scope == "" {
+		return false
+	}
+	for _, r := range scope {
+		// scope-token = 1*( %x21 / %x23-5B / %x5D-7E )
+		//
+		// That is, only printable ASCII characters are allowed, except for
+		// space (0x20, the scope separator), double quote (0x22) and
+		// backslash (0x5C). The condition below rejects any character that
+		// is neither '!' (0x21), nor in '#'..'[' (0x23-0x5B), nor in
+		// ']'..'~' (0x5D-0x7E).
+		if r != 0x21 && (r < 0x23 || r > 0x5B) && (r < 0x5D || r > 0x7E) {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *Builder) buildX509CATemplate(publicKey crypto.PublicKey, parentChain []*x509.Certificate, ttl time.Duration, expirationCap time.Time) (*x509.Certificate, error) {

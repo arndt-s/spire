@@ -378,6 +378,8 @@ func (s *Server) newCredBuilder(cat catalog.Catalog) (*credtemplate.Builder, err
 		WITSVIDTTL:          s.config.WITSVIDTTL,
 		JWTIssuer:           s.config.JWTIssuer,
 		WITIssuer:           s.config.WITIssuer,
+		WAGTTL:              s.config.WAGTTL,
+		WAGIssuer:           s.config.WAGIssuer,
 		CredentialComposers: cat.GetCredentialComposers(),
 		TLSPolicy:           s.config.TLSPolicy,
 	})

@@ -78,6 +78,9 @@ type Config struct {
 	// WITSVIDTTL is default time-to-live for WIT-SVIDs
 	WITSVIDTTL time.Duration
 
+	// WAGTTL is default time-to-live for WAGs (Workload Authorization Grants)
+	WAGTTL time.Duration
+
 	// CATTL is the time-to-live for the server CA. This only applies to
 	// self-signed CA certificates, otherwise it is up to the upstream CA.
 	CATTL time.Duration
@@ -89,6 +92,10 @@ type Config struct {
 	// WITIssuer is used as the issuer claim in WIT-SVIDs minted by the server.
 	// If unset, the WIT-SVID will not have an issuer claim.
 	WITIssuer string
+
+	// WAGIssuer is used as the issuer claim in WAGs minted by the server.
+	// It is required when WAGs are enabled.
+	WAGIssuer string
 
 	// CASubject is the subject used in the CA certificate
 	CASubject pkix.Name

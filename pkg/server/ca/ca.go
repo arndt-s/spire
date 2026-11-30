@@ -37,9 +37,11 @@ type ServerCA interface {
 	SignWorkloadX509SVID(ctx context.Context, params WorkloadX509SVIDParams) ([]*x509.Certificate, error)
 	SignWorkloadJWTSVID(ctx context.Context, params WorkloadJWTSVIDParams) (string, error)
 	SignWorkloadWITSVID(ctx context.Context, params WorkloadWITSVIDParams) (string, error)
+	SignWorkloadWAG(ctx context.Context, params WorkloadWAGParams) (string, error)
 	TaintedAuthorities() <-chan []*x509.Certificate
 	IsJWTSVIDsDisabled() bool
 	IsWITSVIDsDisabled() bool
+	IsWAGsDisabled() bool
 }
 
 // DownstreamX509CAParams are parameters relevant to downstream X.509 CA creation
@@ -115,6 +117,28 @@ type WorkloadWITSVIDParams struct {
 
 	// PublicKey is used for the cnf claim
 	PublicKey jose.JSONWebKey
+}
+
+// WorkloadWAGParams are parameters relevant to Workload Authorization Grant
+// (WAG) creation
+type WorkloadWAGParams struct {
+	// SPIFFE ID of the workload, used as the "sub" claim
+	SPIFFEID spiffeid.ID
+
+	// TTL is the desired time-to-live of the WAG. Regardless of the TTL, the
+	// lifetime of the token will be capped to that of the signing key.
+	TTL time.Duration
+
+	// Audience is the issuer identifier of the authorization server the WAG
+	// is intended for, used as the "aud" claim
+	Audience string
+
+	// Scope is an optional list of scopes, used as the "scope" claim
+	Scope []string
+
+	// Nickname is an optional human-readable nickname of the workload, used
+	// as the "nickname" claim
+	Nickname string
 }
 
 type X509CA struct {
@@ -457,6 +481,37 @@ func (ca *CA) SignWorkloadWITSVID(ctx context.Context, params WorkloadWITSVIDPar
 	return token, nil
 }
 
+func (ca *CA) SignWorkloadWAG(ctx context.Context, params WorkloadWAGParams) (string, error) {
+	wagKey := ca.WAGKey()
+	if wagKey == nil {
+		return "", errors.New("WAG key is not available for signing")
+	}
+
+	claims, err := ca.c.CredBuilder.BuildWorkloadWAGClaims(ctx, credtemplate.WorkloadWAGParams{
+		SPIFFEID:      params.SPIFFEID,
+		Audience:      params.Audience,
+		Scope:         params.Scope,
+		Nickname:      params.Nickname,
+		TTL:           params.TTL,
+		ExpirationCap: wagKey.NotAfter,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	token, err := ca.signWAG(wagKey, claims)
+	if err != nil {
+		return "", fmt.Errorf("unable to sign WAG: %w", err)
+	}
+
+	if err := ca.c.CredValidator.ValidateWorkloadWAG(token, params.SPIFFEID, params.Audience); err != nil {
+		return "", err
+	}
+
+	telemetry_server.IncrServerCASignWAGCounter(ca.c.Metrics)
+	return token, nil
+}
+
 func (ca *CA) getX509CA() (*X509CA, []*x509.Certificate, error) {
 	ca.mu.RLock()
 	defer ca.mu.RUnlock()
@@ -538,6 +593,34 @@ func (ca *CA) signWITSVID(witKey *WITKey, claims map[string]any) (string, error)
 	signedToken, err := jwt.Signed(jwtSigner).Claims(claims).Serialize()
 	if err != nil {
 		return "", fmt.Errorf("failed to sign WIT SVID: %w", err)
+	}
+
+	return signedToken, nil
+}
+
+func (ca *CA) signWAG(wagKey *WAGKey, claims map[string]any) (string, error) {
+	alg, err := cryptoutil.JoseAlgFromPublicKey(wagKey.Signer.Public())
+	if err != nil {
+		return "", fmt.Errorf("failed to determine WAG key algorithm: %w", err)
+	}
+
+	jwtSigner, err := jose.NewSigner(
+		jose.SigningKey{
+			Algorithm: alg,
+			Key: jose.JSONWebKey{
+				Key:   cryptosigner.Opaque(wagKey.Signer),
+				KeyID: wagKey.Kid,
+			},
+		},
+		new(jose.SignerOptions).WithType(credtemplate.WAGType),
+	)
+	if err != nil {
+		return "", fmt.Errorf("failed to configure WAG signer: %w", err)
+	}
+
+	signedToken, err := jwt.Signed(jwtSigner).Claims(claims).Serialize()
+	if err != nil {
+		return "", fmt.Errorf("failed to sign WAG: %w", err)
 	}
 
 	return signedToken, nil

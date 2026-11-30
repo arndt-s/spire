@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -132,6 +133,8 @@ type experimentalConfig struct {
 	DefaultWITSVIDTTL          string                      `hcl:"default_wit_svid_ttl" yaml:"default_wit_svid_ttl"`
 	EnableWAGs                 bool                        `hcl:"enable_wags" yaml:"enable_wags"`
 	WAGKeyType                 string                      `hcl:"wag_key_type" yaml:"wag_key_type"`
+	WAGIssuer                  string                      `hcl:"wag_issuer" yaml:"wag_issuer"`
+	DefaultWAGTTL              string                      `hcl:"default_wag_ttl" yaml:"default_wag_ttl"`
 
 	Flags fflag.RawConfig `hcl:"feature_flags" yaml:"feature_flags"`
 
@@ -636,6 +639,16 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 		sc.WITSVIDTTL = credtemplate.DefaultWITSVIDTTL
 	}
 
+	if c.Server.Experimental.DefaultWAGTTL != "" {
+		ttl, err := time.ParseDuration(c.Server.Experimental.DefaultWAGTTL)
+		if err != nil {
+			return nil, fmt.Errorf("could not parse default WAG ttl %q: %w", c.Server.Experimental.DefaultWAGTTL, err)
+		}
+		sc.WAGTTL = ttl
+	} else {
+		sc.WAGTTL = credtemplate.DefaultWAGTTL
+	}
+
 	if c.Server.CATTL != "" {
 		ttl, err := time.ParseDuration(c.Server.CATTL)
 		if err != nil {
@@ -666,6 +679,12 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 			name: "default_wit_svid_ttl",
 			ttl:  sc.WITSVIDTTL,
 		},
+	}
+	if c.Server.Experimental.EnableWAGs {
+		ttlChecks = append(ttlChecks, ttlCheck{
+			name: "default_wag_ttl",
+			ttl:  sc.WAGTTL,
+		})
 	}
 	if sc.AgentTTL != 0 {
 		ttlChecks = append(ttlChecks, ttlCheck{
@@ -760,6 +779,13 @@ func newServerConfig(c *Config, logOptions []log.Option, allowUnknownConfig, ski
 
 	sc.JWTIssuer = c.Server.JWTIssuer
 	sc.WITIssuer = c.Server.Experimental.WITIssuer
+
+	if c.Server.Experimental.EnableWAGs {
+		if err := validateWAGIssuer(c.Server.Experimental.WAGIssuer); err != nil {
+			return nil, fmt.Errorf("invalid wag_issuer: %w", err)
+		}
+	}
+	sc.WAGIssuer = c.Server.Experimental.WAGIssuer
 
 	if subject := c.Server.CASubject; subject != nil {
 		sc.CASubject = pkix.Name{
@@ -1310,4 +1336,30 @@ func isPKIXNameEmpty(name pkix.Name) bool {
 	// but reflect.DeepEqual is more convenient and safe for this particular
 	// use.
 	return reflect.DeepEqual(name, pkix.Name{})
+}
+
+// validateWAGIssuer validates that the given WAG issuer is an issuer identifier
+// as required by the Workload Authorization Grant specification: a URL using
+// the https scheme with no query or fragment component.
+func validateWAGIssuer(issuer string) error {
+	if issuer == "" {
+		return errors.New("must be set when enable_wags is true")
+	}
+	u, err := url.Parse(issuer)
+	if err != nil {
+		return err
+	}
+	switch {
+	case u.Scheme != "https":
+		return errors.New("must use the https scheme")
+	case u.Host == "":
+		return errors.New("must have a host")
+	case u.User != nil:
+		return errors.New("must not have user info")
+	case u.RawQuery != "" || u.ForceQuery:
+		return errors.New("must not have a query component")
+	case u.Fragment != "" || strings.Contains(issuer, "#"):
+		return errors.New("must not have a fragment component")
+	}
+	return nil
 }

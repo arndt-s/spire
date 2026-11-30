@@ -10,6 +10,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/spire/pkg/server/credtemplate"
 	"github.com/spiffe/spire/pkg/server/credvalidator"
 	"github.com/spiffe/spire/test/clock"
 	"github.com/spiffe/spire/test/testkey"
@@ -468,6 +469,149 @@ func TestValidateWorkloadWITSVID(t *testing.T) {
 	}
 }
 
+func TestValidateWorkloadWAG(t *testing.T) {
+	const audience = "https://as.example.org"
+
+	for _, tc := range []struct {
+		desc      string
+		setup     func(claims *jwt.Claims)
+		makeWAG   func(t *testing.T, claims any) string
+		expectErr string
+	}{
+		{
+			desc:  "bare minimum",
+			setup: func(claims *jwt.Claims) {},
+		},
+		{
+			desc:  "malformed WAG",
+			setup: func(claims *jwt.Claims) {},
+			makeWAG: func(t *testing.T, claims any) string {
+				return "not-a-jwt"
+			},
+			expectErr: "failed to parse WAG for validation: go-jose/go-jose: compact JWS format must have three parts",
+		},
+		{
+			desc:      "missing typ header",
+			setup:     func(claims *jwt.Claims) {},
+			makeWAG:   makeJWT,
+			expectErr: `invalid WAG "typ" header: expected "oauth-wag+jwt" but got ""`,
+		},
+		{
+			desc:  "unexpected typ header",
+			setup: func(claims *jwt.Claims) {},
+			makeWAG: func(t *testing.T, claims any) string {
+				return makeJWTWithType(t, claims, "JWT")
+			},
+			expectErr: `invalid WAG "typ" header: expected "oauth-wag+jwt" but got "JWT"`,
+		},
+		{
+			desc:  "malformed claims",
+			setup: func(claims *jwt.Claims) {},
+			makeWAG: func(t *testing.T, claims any) string {
+				return makeJWTWithType(t, map[string]any{"aud": 1}, credtemplate.WAGType)
+			},
+			expectErr: "failed to extract WAG claims for validation: go-jose/go-jose/jwt: expected string or array value to unmarshal to Audience",
+		},
+		{
+			desc: "missing issuer",
+			setup: func(claims *jwt.Claims) {
+				claims.Issuer = ""
+			},
+			expectErr: `invalid WAG "iss" claim: required but missing`,
+		},
+		{
+			desc: "unexpected subject",
+			setup: func(claims *jwt.Claims) {
+				claims.Subject = "foo"
+			},
+			expectErr: `invalid WAG "sub" claim: expected "spiffe://domain.test/workload" but got "foo"`,
+		},
+		{
+			desc: "missing audience",
+			setup: func(claims *jwt.Claims) {
+				claims.Audience = nil
+			},
+			expectErr: `invalid WAG "aud" claim: expected ["https://as.example.org"] but got []`,
+		},
+		{
+			desc: "unexpected audience",
+			setup: func(claims *jwt.Claims) {
+				claims.Audience = jwt.Audience{"https://other.example.org"}
+			},
+			expectErr: `invalid WAG "aud" claim: expected ["https://as.example.org"] but got ["https://other.example.org"]`,
+		},
+		{
+			desc: "multiple audiences",
+			setup: func(claims *jwt.Claims) {
+				claims.Audience = jwt.Audience{audience, "https://other.example.org"}
+			},
+			expectErr: `invalid WAG "aud" claim: expected ["https://as.example.org"] but got ["https://as.example.org" "https://other.example.org"]`,
+		},
+		{
+			desc: "missing expiry",
+			setup: func(claims *jwt.Claims) {
+				claims.Expiry = nil
+			},
+			expectErr: `invalid WAG "exp" claim: required but missing`,
+		},
+		{
+			desc: "already expired",
+			setup: func(claims *jwt.Claims) {
+				claims.Expiry = jwt.NewNumericDate(now.Add(-time.Second))
+			},
+			expectErr: fmt.Sprintf(`invalid WAG "exp" claim: already expired as of %s`, now.Add(-time.Second).Format(time.RFC3339)),
+		},
+		{
+			desc: "not yet valid",
+			setup: func(claims *jwt.Claims) {
+				claims.NotBefore = jwt.NewNumericDate(now.Add(time.Second))
+			},
+			expectErr: fmt.Sprintf(`invalid WAG "nbf" claim: not yet valid until %s`, now.Add(time.Second).Format(time.RFC3339)),
+		},
+		{
+			desc: "missing issued at",
+			setup: func(claims *jwt.Claims) {
+				claims.IssuedAt = nil
+			},
+			expectErr: `invalid WAG "iat" claim: required but missing`,
+		},
+		{
+			desc: "missing jti",
+			setup: func(claims *jwt.Claims) {
+				claims.ID = ""
+			},
+			expectErr: `invalid WAG "jti" claim: required but missing`,
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			validator := newValidator(t)
+			claims := &jwt.Claims{
+				Issuer:   "https://wag.example.org",
+				Subject:  workloadID.String(),
+				Audience: jwt.Audience{audience},
+				Expiry:   jwt.NewNumericDate(now.Add(time.Minute)),
+				IssuedAt: jwt.NewNumericDate(now),
+				ID:       "JTI",
+			}
+			tc.setup(claims)
+
+			makeWAGFunc := func(t *testing.T, claims any) string {
+				return makeJWTWithType(t, claims, credtemplate.WAGType)
+			}
+			if tc.makeWAG != nil {
+				makeWAGFunc = tc.makeWAG
+			}
+
+			err := validator.ValidateWorkloadWAG(makeWAGFunc(t, claims), workloadID, audience)
+			if tc.expectErr != "" {
+				require.EqualError(t, err, tc.expectErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func newValidator(t *testing.T) *credvalidator.Validator {
 	validator, err := credvalidator.New(credvalidator.Config{
 		TrustDomain: td,
@@ -480,6 +624,16 @@ func newValidator(t *testing.T) *credvalidator.Validator {
 func makeJWT(t *testing.T, claims any) string {
 	signingKey := jose.SigningKey{Algorithm: jose.ES256, Key: jwtKey}
 	signer, err := jose.NewSigner(signingKey, nil)
+	require.NoError(t, err)
+
+	token, err := jwt.Signed(signer).Claims(claims).Serialize()
+	require.NoError(t, err)
+	return token
+}
+
+func makeJWTWithType(t *testing.T, claims any, typ jose.ContentType) string {
+	signingKey := jose.SigningKey{Algorithm: jose.ES256, Key: jwtKey}
+	signer, err := jose.NewSigner(signingKey, new(jose.SignerOptions).WithType(typ))
 	require.NoError(t, err)
 
 	token, err := jwt.Signed(signer).Claims(claims).Serialize()

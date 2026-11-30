@@ -499,6 +499,26 @@ func TestMergeInput(t *testing.T) {
 			},
 		},
 		{
+			msg: "wag_issuer should be configurable by file",
+			fileInput: func(c *Config) {
+				c.Server.Experimental.WAGIssuer = "https://wag.example.org"
+			},
+			cliFlags: []string{},
+			test: func(t *testing.T, c *Config) {
+				require.Equal(t, "https://wag.example.org", c.Server.Experimental.WAGIssuer)
+			},
+		},
+		{
+			msg: "default_wag_ttl should be configurable by file",
+			fileInput: func(c *Config) {
+				c.Server.Experimental.DefaultWAGTTL = "2m"
+			},
+			cliFlags: []string{},
+			test: func(t *testing.T, c *Config) {
+				require.Equal(t, "2m", c.Server.Experimental.DefaultWAGTTL)
+			},
+		},
+		{
 			msg: "default_wit_svid_ttl should be configurable by file",
 			fileInput: func(c *Config) {
 				c.Server.Experimental.DefaultWITSVIDTTL = "4h"
@@ -1389,9 +1409,122 @@ func TestNewServerConfig(t *testing.T) {
 			msg: "enable_wags enables WAGs",
 			input: func(c *Config) {
 				c.Server.Experimental.EnableWAGs = true
+				c.Server.Experimental.WAGIssuer = "https://wag.example.org"
 			},
 			test: func(t *testing.T, c *server.Config) {
 				require.False(t, c.DisableWAGs)
+				require.Equal(t, "https://wag.example.org", c.WAGIssuer)
+			},
+		},
+		{
+			msg: "wag_issuer with path is accepted",
+			input: func(c *Config) {
+				c.Server.Experimental.EnableWAGs = true
+				c.Server.Experimental.WAGIssuer = "https://wag.example.org:8443/tenant1"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Equal(t, "https://wag.example.org:8443/tenant1", c.WAGIssuer)
+			},
+		},
+		{
+			msg: "wag_issuer is not validated when WAGs are disabled",
+			input: func(c *Config) {
+				c.Server.Experimental.WAGIssuer = "not-a-url"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.True(t, c.DisableWAGs)
+				require.Equal(t, "not-a-url", c.WAGIssuer)
+			},
+		},
+		{
+			msg:         "wag_issuer is required when enable_wags is true",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.EnableWAGs = true
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "wag_issuer with http scheme returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.EnableWAGs = true
+				c.Server.Experimental.WAGIssuer = "http://wag.example.org"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "wag_issuer without host returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.EnableWAGs = true
+				c.Server.Experimental.WAGIssuer = "https:///path"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "wag_issuer with query returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.EnableWAGs = true
+				c.Server.Experimental.WAGIssuer = "https://wag.example.org?tenant=1"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "wag_issuer with fragment returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.EnableWAGs = true
+				c.Server.Experimental.WAGIssuer = "https://wag.example.org#tenant"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg:         "wag_issuer with user info returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.EnableWAGs = true
+				c.Server.Experimental.WAGIssuer = "https://user@wag.example.org"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
+			},
+		},
+		{
+			msg: "default_wag_ttl is correctly parsed",
+			input: func(c *Config) {
+				c.Server.Experimental.DefaultWAGTTL = "2m"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Equal(t, 2*time.Minute, c.WAGTTL)
+			},
+		},
+		{
+			msg:   "default_wag_ttl defaults when unset",
+			input: func(c *Config) {},
+			test: func(t *testing.T, c *server.Config) {
+				require.Equal(t, credtemplate.DefaultWAGTTL, c.WAGTTL)
+			},
+		},
+		{
+			msg:         "invalid default_wag_ttl returns an error",
+			expectError: true,
+			input: func(c *Config) {
+				c.Server.Experimental.DefaultWAGTTL = "b"
+			},
+			test: func(t *testing.T, c *server.Config) {
+				require.Nil(t, c)
 			},
 		},
 		{
@@ -3024,4 +3157,34 @@ func webPKIConfigTest(t *testing.T) federatesWithConfig {
 	require.NoError(t, hcl.Decode(webPKIConfig, configString))
 
 	return *webPKIConfig
+}
+
+func TestValidateWAGIssuer(t *testing.T) {
+	for _, tc := range []struct {
+		issuer    string
+		expectErr string
+	}{
+		{issuer: "https://wag.example.org"},
+		{issuer: "https://wag.example.org/"},
+		{issuer: "https://wag.example.org:8443/tenant1"},
+		{issuer: "", expectErr: "must be set when enable_wags is true"},
+		{issuer: "wag.example.org", expectErr: "must use the https scheme"},
+		{issuer: "http://wag.example.org", expectErr: "must use the https scheme"},
+		{issuer: "https:///path", expectErr: "must have a host"},
+		{issuer: "https://user@wag.example.org", expectErr: "must not have user info"},
+		{issuer: "https://wag.example.org?tenant=1", expectErr: "must not have a query component"},
+		{issuer: "https://wag.example.org?", expectErr: "must not have a query component"},
+		{issuer: "https://wag.example.org#tenant", expectErr: "must not have a fragment component"},
+		{issuer: "https://wag.example.org#", expectErr: "must not have a fragment component"},
+		{issuer: "https://wag.example.org/%zz", expectErr: `parse "https://wag.example.org/%zz": invalid URL escape "%zz"`},
+	} {
+		t.Run(tc.issuer, func(t *testing.T) {
+			err := validateWAGIssuer(tc.issuer)
+			if tc.expectErr != "" {
+				require.EqualError(t, err, tc.expectErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }

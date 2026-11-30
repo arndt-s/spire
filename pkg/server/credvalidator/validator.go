@@ -8,10 +8,12 @@ import (
 	"time"
 
 	"github.com/andres-erbsen/clock"
+	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/spire/pkg/common/idutil"
 	"github.com/spiffe/spire/pkg/common/jwtsvid"
+	"github.com/spiffe/spire/pkg/server/credtemplate"
 )
 
 type Config struct {
@@ -158,6 +160,46 @@ func (v *Validator) ValidateWorkloadWITSVID(rawToken string, id spiffeid.ID) err
 		return fmt.Errorf(`invalid WIT-SVID "nbf" claim: not yet valid until %s`, claims.NotBefore.Time().Format(time.RFC3339))
 	case slices.Contains(claims.Audience, ""):
 		return errors.New(`invalid WIT-SVID "aud" claim: contains empty value`)
+	}
+	return nil
+}
+
+func (v *Validator) ValidateWorkloadWAG(rawToken string, id spiffeid.ID, audience string) error {
+	token, err := jwt.ParseSigned(rawToken, jwtsvid.AllowedSignatureAlgorithms)
+	if err != nil {
+		return fmt.Errorf("failed to parse WAG for validation: %w", err)
+	}
+
+	if len(token.Headers) != 1 {
+		return fmt.Errorf("invalid WAG: expected exactly one signature but got %d", len(token.Headers))
+	}
+	if typ, _ := token.Headers[0].ExtraHeaders[jose.HeaderType].(string); typ != credtemplate.WAGType {
+		return fmt.Errorf(`invalid WAG "typ" header: expected %q but got %q`, credtemplate.WAGType, typ)
+	}
+
+	var claims jwt.Claims
+	if err := token.UnsafeClaimsWithoutVerification(&claims); err != nil {
+		return fmt.Errorf("failed to extract WAG claims for validation: %w", err)
+	}
+
+	now := v.clock.Now()
+	switch {
+	case claims.Issuer == "":
+		return errors.New(`invalid WAG "iss" claim: required but missing`)
+	case claims.Subject != id.String():
+		return fmt.Errorf(`invalid WAG "sub" claim: expected %q but got %q`, id, claims.Subject)
+	case len(claims.Audience) != 1 || claims.Audience[0] != audience:
+		return fmt.Errorf(`invalid WAG "aud" claim: expected [%q] but got %q`, audience, []string(claims.Audience))
+	case claims.Expiry == nil:
+		return errors.New(`invalid WAG "exp" claim: required but missing`)
+	case !claims.Expiry.Time().After(now):
+		return fmt.Errorf(`invalid WAG "exp" claim: already expired as of %s`, claims.Expiry.Time().Format(time.RFC3339))
+	case claims.NotBefore != nil && claims.NotBefore.Time().After(now):
+		return fmt.Errorf(`invalid WAG "nbf" claim: not yet valid until %s`, claims.NotBefore.Time().Format(time.RFC3339))
+	case claims.IssuedAt == nil:
+		return errors.New(`invalid WAG "iat" claim: required but missing`)
+	case claims.ID == "":
+		return errors.New(`invalid WAG "jti" claim: required but missing`)
 	}
 	return nil
 }

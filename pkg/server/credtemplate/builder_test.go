@@ -14,6 +14,7 @@ import (
 	"math"
 	"math/big"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +51,7 @@ var (
 	x509SVIDNotAfter = now.Add(credtemplate.DefaultX509SVIDTTL)
 	jwtSVIDNotAfter  = now.Add(credtemplate.DefaultJWTSVIDTTL)
 	witSVIDNotAfter  = now.Add(credtemplate.DefaultWITSVIDTTL)
+	wagNotAfter      = now.Add(credtemplate.DefaultWAGTTL)
 	caKeyUsage       = x509.KeyUsageCertSign | x509.KeyUsageCRLSign
 	svidKeyUsage     = x509.KeyUsageKeyEncipherment | x509.KeyUsageKeyAgreement | x509.KeyUsageDigitalSignature
 	svidExtKeyUsage  = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
@@ -88,6 +90,7 @@ func TestNewBuilderSetsDefaults(t *testing.T) {
 		X509SVIDTTL:     credtemplate.DefaultX509SVIDTTL,
 		JWTSVIDTTL:      credtemplate.DefaultJWTSVIDTTL,
 		WITSVIDTTL:      credtemplate.DefaultWITSVIDTTL,
+		WAGTTL:          credtemplate.DefaultWAGTTL,
 		JWTIssuer:       "",
 		AgentSVIDTTL:    credtemplate.DefaultX509SVIDTTL,
 	}, config)
@@ -102,6 +105,8 @@ func TestNewBuilderAllowsConfigOverrides(t *testing.T) {
 		X509SVIDTTL:     2 * time.Minute,
 		JWTSVIDTTL:      3 * time.Minute,
 		WITSVIDTTL:      4 * time.Minute,
+		WAGTTL:          5 * time.Minute,
+		WAGIssuer:       "https://wag.example.org",
 		JWTIssuer:       "ISSUER",
 		AgentSVIDTTL:    4 * time.Minute,
 	}
@@ -1525,4 +1530,190 @@ func loadGrpcPlugin(t *testing.T) credentialcomposer.CredentialComposer {
 	cc := new(credentialcomposer.V1)
 	plugintest.Load(t, catalog.MakeBuiltIn("grpcPlugin", server), cc)
 	return cc
+}
+
+func TestBuildWorkloadWAGClaims(t *testing.T) {
+	const wagIssuer = "https://wag.example.org"
+	const audience = "https://as.example.org"
+
+	for _, tc := range []struct {
+		desc             string
+		overrideConfig   func(config *credtemplate.Config)
+		overrideParams   func(params *credtemplate.WorkloadWAGParams)
+		overrideExpected func(expected map[string]any)
+		expectErr        string
+	}{
+		{
+			desc: "defaults",
+		},
+		{
+			desc: "empty SPIFFE ID",
+			overrideParams: func(params *credtemplate.WorkloadWAGParams) {
+				params.SPIFFEID = spiffeid.ID{}
+			},
+			expectErr: "invalid WAG ID: cannot be empty",
+		},
+		{
+			desc: "SPIFFE ID from another trust domain",
+			overrideParams: func(params *credtemplate.WorkloadWAGParams) {
+				params.SPIFFEID = spiffeid.RequireFromString("spiffe://otherdomain.test/workload")
+			},
+			expectErr: `invalid WAG ID: "spiffe://otherdomain.test/workload" is not a member of trust domain "domain.test"`,
+		},
+		{
+			desc: "empty audience",
+			overrideParams: func(params *credtemplate.WorkloadWAGParams) {
+				params.Audience = ""
+			},
+			expectErr: "invalid WAG audience: cannot be empty",
+		},
+		{
+			desc: "empty issuer",
+			overrideConfig: func(config *credtemplate.Config) {
+				config.WAGIssuer = ""
+			},
+			expectErr: "invalid WAG issuer: cannot be empty",
+		},
+		{
+			desc: "override WAGTTL",
+			overrideConfig: func(config *credtemplate.Config) {
+				config.WAGTTL = credtemplate.DefaultWAGTTL * 2
+			},
+			overrideExpected: func(expected map[string]any) {
+				expected["exp"] = jwt.NewNumericDate(now.Add(credtemplate.DefaultWAGTTL * 2))
+			},
+		},
+		{
+			desc: "ttl capped by expiration cap",
+			overrideParams: func(params *credtemplate.WorkloadWAGParams) {
+				params.ExpirationCap = now.Add(time.Minute)
+			},
+			overrideExpected: func(expected map[string]any) {
+				expected["exp"] = jwt.NewNumericDate(now.Add(time.Minute))
+			},
+		},
+		{
+			desc: "with ttl",
+			overrideParams: func(params *credtemplate.WorkloadWAGParams) {
+				params.TTL = credtemplate.DefaultWAGTTL / 2
+			},
+			overrideExpected: func(expected map[string]any) {
+				expected["exp"] = jwt.NewNumericDate(now.Add(credtemplate.DefaultWAGTTL / 2))
+			},
+		},
+		{
+			desc: "with scope",
+			overrideParams: func(params *credtemplate.WorkloadWAGParams) {
+				params.Scope = []string{"issues:read", "issues:write"}
+			},
+			overrideExpected: func(expected map[string]any) {
+				expected["scope"] = "issues:read issues:write"
+			},
+		},
+		{
+			desc: "with empty scope token",
+			overrideParams: func(params *credtemplate.WorkloadWAGParams) {
+				params.Scope = []string{"issues:read", ""}
+			},
+			expectErr: `invalid WAG scope ""`,
+		},
+		{
+			desc: "with scope token containing a space",
+			overrideParams: func(params *credtemplate.WorkloadWAGParams) {
+				params.Scope = []string{"issues:read issues:write"}
+			},
+			expectErr: `invalid WAG scope "issues:read issues:write"`,
+		},
+		{
+			desc: "with scope token containing an invalid character",
+			overrideParams: func(params *credtemplate.WorkloadWAGParams) {
+				params.Scope = []string{`issues"read`}
+			},
+			expectErr: `invalid WAG scope "issues\"read"`,
+		},
+		{
+			desc: "with nickname",
+			overrideParams: func(params *credtemplate.WorkloadWAGParams) {
+				params.Nickname = "Invoice triage"
+			},
+			overrideExpected: func(expected map[string]any) {
+				expected["nickname"] = "Invoice triage"
+			},
+		},
+		{
+			desc: "with nickname of maximum length",
+			overrideParams: func(params *credtemplate.WorkloadWAGParams) {
+				params.Nickname = strings.Repeat("ä", credtemplate.MaxWAGNicknameLength)
+			},
+			overrideExpected: func(expected map[string]any) {
+				expected["nickname"] = strings.Repeat("ä", credtemplate.MaxWAGNicknameLength)
+			},
+		},
+		{
+			desc: "with nickname too long",
+			overrideParams: func(params *credtemplate.WorkloadWAGParams) {
+				params.Nickname = strings.Repeat("a", credtemplate.MaxWAGNicknameLength+1)
+			},
+			expectErr: "invalid WAG nickname: cannot be longer than 64 characters",
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			overrideConfig := func(config *credtemplate.Config) {
+				config.WAGIssuer = wagIssuer
+				if tc.overrideConfig != nil {
+					tc.overrideConfig(config)
+				}
+			}
+			testBuilder(t, overrideConfig, func(t *testing.T, credBuilder *credtemplate.Builder) {
+				params := credtemplate.WorkloadWAGParams{
+					SPIFFEID: workloadID,
+					Audience: audience,
+				}
+				if tc.overrideParams != nil {
+					tc.overrideParams(&params)
+				}
+				claims, err := credBuilder.BuildWorkloadWAGClaims(ctx, params)
+				if tc.expectErr != "" {
+					require.EqualError(t, err, tc.expectErr)
+					return
+				}
+				require.NoError(t, err)
+
+				// The jti is random; assert it is set and remove it before
+				// comparing the rest of the claims.
+				require.IsType(t, "", claims["jti"])
+				require.NotEmpty(t, claims["jti"])
+				delete(claims, "jti")
+
+				expected := map[string]any{
+					"iss": wagIssuer,
+					"sub": workloadID.String(),
+					"aud": audience,
+					"exp": jwt.NewNumericDate(wagNotAfter),
+					"iat": jwt.NewNumericDate(now),
+				}
+				if tc.overrideExpected != nil {
+					tc.overrideExpected(expected)
+				}
+				require.Equal(t, expected, claims)
+			})
+		})
+	}
+}
+
+func TestBuildWorkloadWAGClaimsUniqueJTI(t *testing.T) {
+	overrideConfig := func(config *credtemplate.Config) {
+		config.WAGIssuer = "https://wag.example.org"
+	}
+	testBuilder(t, overrideConfig, func(t *testing.T, credBuilder *credtemplate.Builder) {
+		params := credtemplate.WorkloadWAGParams{
+			SPIFFEID: workloadID,
+			Audience: "https://as.example.org",
+		}
+		claims1, err := credBuilder.BuildWorkloadWAGClaims(ctx, params)
+		require.NoError(t, err)
+		claims2, err := credBuilder.BuildWorkloadWAGClaims(ctx, params)
+		require.NoError(t, err)
+		require.NotEqual(t, claims1["jti"], claims2["jti"])
+	})
 }
