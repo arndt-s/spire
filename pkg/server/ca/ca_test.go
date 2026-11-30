@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/spire/pkg/common/health"
@@ -22,6 +23,7 @@ import (
 	"github.com/spiffe/spire/pkg/server/credvalidator"
 	"github.com/spiffe/spire/test/clock"
 	"github.com/spiffe/spire/test/fakes/fakehealthchecker"
+	"github.com/spiffe/spire/test/testkey"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
@@ -34,11 +36,17 @@ qQDuoXqa8i3YOPk5fLib4ORzqD9NJFcrKjI+LLtipQe9yu/eY1K0yhBa
 -----END PRIVATE KEY-----
 `))
 
+	// wagSigner is a dedicated key for WAG signing, so tests can assert that
+	// WAGs are not signed with the JWT key.
+	wagSigner = testkey.MustEC256()
+
 	ctx = context.Background()
 
 	trustDomainExample = spiffeid.RequireTrustDomainFromString("example.org")
 	trustDomainFoo     = spiffeid.RequireTrustDomainFromString("foo.com")
 )
+
+const testWAGIssuer = "https://wag.example.org"
 
 func TestCA(t *testing.T) {
 	suite.Run(t, new(CATestSuite))
@@ -75,6 +83,7 @@ func (s *CATestSuite) SetupTest() {
 		X509CASubject: pkix.Name{CommonName: "TESTCA"},
 		X509CATTL:     10 * time.Minute,
 		X509SVIDTTL:   time.Minute,
+		WAGIssuer:     testWAGIssuer,
 	})
 	s.Require().NoError(err)
 
@@ -97,6 +106,7 @@ func (s *CATestSuite) SetupTest() {
 	s.setX509CA(true)
 	s.setJWTKey()
 	s.setWITKey()
+	s.setWAGKey()
 }
 
 func (s *CATestSuite) TestDisableJWTSVIDs() {
@@ -119,6 +129,17 @@ func (s *CATestSuite) TestDisableWITSVIDs() {
 		DisableWITSVIDs: true,
 	})
 	s.True(ca.IsWITSVIDsDisabled(), "DisableWITSVIDs not changed to true")
+}
+
+func (s *CATestSuite) TestDisableWAGs() {
+	s.False(s.ca.IsWAGsDisabled(), "DisableWAGs should be false by default")
+
+	ca := NewCA(Config{
+		TrustDomain:   trustDomainExample,
+		HealthChecker: s.healthChecker,
+		DisableWAGs:   true,
+	})
+	s.True(ca.IsWAGsDisabled(), "DisableWAGs not changed to true")
 }
 
 func (s *CATestSuite) TestSignServerX509SVIDNoCASet() {
@@ -585,6 +606,83 @@ func (s *CATestSuite) TestSignWorkloadWITSVIDValidation() {
 	s.Require().EqualError(err, "public key must have algorithm set")
 }
 
+func (s *CATestSuite) TestNoWAGKeySet() {
+	s.ca.SetWAGKey(nil)
+	_, err := s.ca.SignWorkloadWAG(ctx, s.createWAGParams(trustDomainExample, 0))
+	s.Require().EqualError(err, "WAG key is not available for signing")
+}
+
+func (s *CATestSuite) TestSignWorkloadWAG() {
+	params := s.createWAGParams(trustDomainExample, 0)
+	params.Scope = []string{"issues:read", "issues:write"}
+	params.Nickname = "Invoice triage"
+
+	token, err := s.ca.SignWorkloadWAG(ctx, params)
+	s.Require().NoError(err)
+
+	parsed, err := jwt.ParseSigned(token, []jose.SignatureAlgorithm{jose.ES256})
+	s.Require().NoError(err)
+	s.Require().Len(parsed.Headers, 1)
+	s.Require().Equal("KID", parsed.Headers[0].KeyID)
+	s.Require().Equal(credtemplate.WAGType, parsed.Headers[0].ExtraHeaders[jose.HeaderType])
+
+	// The WAG must be signed by the WAG key, not the JWT key.
+	var claims map[string]any
+	s.Require().Error(parsed.Claims(testSigner.Public(), &claims))
+	s.Require().NoError(parsed.Claims(wagSigner.Public(), &claims))
+
+	s.Require().NotEmpty(claims["jti"])
+	delete(claims, "jti")
+	s.Require().Equal(map[string]any{
+		"iss":      testWAGIssuer,
+		"sub":      "spiffe://example.org/workload",
+		"aud":      "https://as.example.org",
+		"iat":      float64(s.clock.Now().Unix()),
+		"exp":      float64(s.clock.Now().Add(credtemplate.DefaultWAGTTL).Unix()),
+		"scope":    "issues:read issues:write",
+		"nickname": "Invoice triage",
+	}, claims)
+}
+
+func (s *CATestSuite) TestSignWorkloadWAGUsesDefaultTTLIfTTLUnspecified() {
+	token, err := s.ca.SignWorkloadWAG(ctx, s.createWAGParams(trustDomainExample, 0))
+	s.Require().NoError(err)
+	issuedAt, expiresAt, err := jwtsvid.GetTokenExpiry(token)
+	s.Require().NoError(err)
+	s.Require().Equal(s.clock.Now(), issuedAt)
+	s.Require().Equal(s.clock.Now().Add(credtemplate.DefaultWAGTTL), expiresAt)
+}
+
+func (s *CATestSuite) TestSignWorkloadWAGUsesTTLIfSpecified() {
+	token, err := s.ca.SignWorkloadWAG(ctx, s.createWAGParams(trustDomainExample, time.Minute+time.Second))
+	s.Require().NoError(err)
+	issuedAt, expiresAt, err := jwtsvid.GetTokenExpiry(token)
+	s.Require().NoError(err)
+	s.Require().Equal(s.clock.Now(), issuedAt)
+	s.Require().Equal(s.clock.Now().Add(time.Minute+time.Second), expiresAt)
+}
+
+func (s *CATestSuite) TestSignWorkloadWAGCapsTTLToKeyExpiry() {
+	token, err := s.ca.SignWorkloadWAG(ctx, s.createWAGParams(trustDomainExample, 48*time.Hour))
+	s.Require().NoError(err)
+	issuedAt, expiresAt, err := jwtsvid.GetTokenExpiry(token)
+	s.Require().NoError(err)
+	s.Require().Equal(s.clock.Now(), issuedAt)
+	s.Require().Equal(s.clock.Now().Add(time.Hour), expiresAt)
+}
+
+func (s *CATestSuite) TestSignWorkloadWAGValidation() {
+	// spiffe id for wrong trust domain
+	_, err := s.ca.SignWorkloadWAG(ctx, s.createWAGParams(trustDomainFoo, 0))
+	s.Require().EqualError(err, `invalid WAG ID: "spiffe://foo.com/workload" is not a member of trust domain "example.org"`)
+
+	// empty audience
+	params := s.createWAGParams(trustDomainExample, 0)
+	params.Audience = ""
+	_, err = s.ca.SignWorkloadWAG(ctx, params)
+	s.Require().EqualError(err, "invalid WAG audience: cannot be empty")
+}
+
 func (s *CATestSuite) TestSignDownstreamX509CA() {
 	svidChain, err := s.ca.SignDownstreamX509CA(ctx, s.createDownstreamX509CAParams())
 	s.Require().NoError(err)
@@ -686,6 +784,14 @@ func (s *CATestSuite) setWITKey() {
 	})
 }
 
+func (s *CATestSuite) setWAGKey() {
+	s.ca.SetWAGKey(&WAGKey{
+		Signer:   wagSigner,
+		Kid:      "KID",
+		NotAfter: s.clock.Now().Add(time.Hour),
+	})
+}
+
 func (s *CATestSuite) createServerX509SVIDParams() ServerX509SVIDParams {
 	return ServerX509SVIDParams{
 		PublicKey: testSigner.Public(),
@@ -736,6 +842,14 @@ func (s *CATestSuite) createWITSVIDParams(trustDomain spiffeid.TrustDomain, ttl 
 			Key:       testSigner.Public(),
 			Algorithm: "ES256",
 		},
+	}
+}
+
+func (s *CATestSuite) createWAGParams(trustDomain spiffeid.TrustDomain, ttl time.Duration) WorkloadWAGParams {
+	return WorkloadWAGParams{
+		SPIFFEID: spiffeid.RequireFromPath(trustDomain, "/workload"),
+		Audience: "https://as.example.org",
+		TTL:      ttl,
 	}
 }
 

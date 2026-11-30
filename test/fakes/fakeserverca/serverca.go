@@ -29,8 +29,11 @@ type Options struct {
 	X509SVIDTTL     time.Duration
 	JWTSVIDTTL      time.Duration
 	WITSVIDTTL      time.Duration
+	WAGTTL          time.Duration
+	WAGIssuer       string
 	DisableJWTSVIDs bool
 	DisableWITSVIDs bool
+	DisableWAGs     bool
 }
 
 type CA struct {
@@ -42,6 +45,7 @@ type CA struct {
 	err             error
 	disableJWTSVIDs bool
 	disableWITSVIDs bool
+	disableWAGs     bool
 }
 
 func New(t *testing.T, trustDomain spiffeid.TrustDomain, options *Options) *CA {
@@ -63,6 +67,12 @@ func New(t *testing.T, trustDomain spiffeid.TrustDomain, options *Options) *CA {
 	if options.WITSVIDTTL == 0 {
 		options.WITSVIDTTL = time.Minute
 	}
+	if options.WAGTTL == 0 {
+		options.WAGTTL = time.Minute
+	}
+	if options.WAGIssuer == "" {
+		options.WAGIssuer = "https://wag.example.org"
+	}
 
 	log, _ := test.NewNullLogger()
 
@@ -76,6 +86,8 @@ func New(t *testing.T, trustDomain spiffeid.TrustDomain, options *Options) *CA {
 		X509SVIDTTL:  options.X509SVIDTTL,
 		JWTSVIDTTL:   options.JWTSVIDTTL,
 		WITSVIDTTL:   options.WITSVIDTTL,
+		WAGTTL:       options.WAGTTL,
+		WAGIssuer:    options.WAGIssuer,
 	})
 	require.NoError(t, err)
 
@@ -94,6 +106,7 @@ func New(t *testing.T, trustDomain spiffeid.TrustDomain, options *Options) *CA {
 		HealthChecker:   healthChecker,
 		DisableJWTSVIDs: options.DisableJWTSVIDs,
 		DisableWITSVIDs: options.DisableWITSVIDs,
+		DisableWAGs:     options.DisableWAGs,
 	})
 
 	template, err := credBuilder.BuildSelfSignedX509CATemplate(context.Background(), credtemplate.SelfSignedX509CAParams{
@@ -119,6 +132,11 @@ func New(t *testing.T, trustDomain spiffeid.TrustDomain, options *Options) *CA {
 		Kid:      "KID",
 		NotAfter: options.Clock.Now().Add(time.Hour),
 	})
+	serverCA.SetWAGKey(&ca.WAGKey{
+		Signer:   signer,
+		Kid:      "KID",
+		NotAfter: options.Clock.Now().Add(time.Hour),
+	})
 
 	return &CA{
 		ca:              serverCA,
@@ -127,6 +145,7 @@ func New(t *testing.T, trustDomain spiffeid.TrustDomain, options *Options) *CA {
 		options:         options,
 		bundle:          []*x509.Certificate{caCert},
 		disableJWTSVIDs: options.DisableJWTSVIDs,
+		disableWAGs:     options.DisableWAGs,
 	}
 }
 
@@ -196,6 +215,13 @@ func (c *CA) SignWorkloadWITSVID(ctx context.Context, params ca.WorkloadWITSVIDP
 	return c.ca.SignWorkloadWITSVID(ctx, params)
 }
 
+func (c *CA) SignWorkloadWAG(ctx context.Context, params ca.WorkloadWAGParams) (string, error) {
+	if c.err != nil {
+		return "", c.err
+	}
+	return c.ca.SignWorkloadWAG(ctx, params)
+}
+
 func (c *CA) TaintedAuthorities() <-chan []*x509.Certificate {
 	return c.ca.TaintedAuthorities()
 }
@@ -228,6 +254,10 @@ func (c *CA) WITSVIDTTL() time.Duration {
 	return c.options.WITSVIDTTL
 }
 
+func (c *CA) WAGTTL() time.Duration {
+	return c.options.WAGTTL
+}
+
 func (c *CA) IsJWTSVIDsDisabled() bool {
 	return c.disableJWTSVIDs
 }
@@ -242,4 +272,12 @@ func (c *CA) SetDisableJWTSVIDs(disableJWTSVIDs bool) {
 
 func (c *CA) SetDisableWITSVIDs(disableWITSVIDs bool) {
 	c.disableWITSVIDs = disableWITSVIDs
+}
+
+func (c *CA) IsWAGsDisabled() bool {
+	return c.disableWAGs
+}
+
+func (c *CA) SetDisableWAGs(disableWAGs bool) {
+	c.disableWAGs = disableWAGs
 }

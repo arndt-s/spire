@@ -911,6 +911,10 @@ const (
 	// Telemetry tags a telemetry module
 	Telemetry = "telemetry"
 
+	// WAG functionality related to a WAG (Workload Authorization Grant); should be
+	// used with other tags to add clarity
+	WAG = "wag"
+
 	// WAGKey functionality related to a WAG (Workload Authorization Grant) key; should be
 	// used with other tags to add clarity. Should NEVER actually provide the key itself,
 	// use Key ID instead.

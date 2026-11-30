@@ -118,6 +118,12 @@ func IncrServerCASignJWTSVIDCounter(m telemetry.Metrics) {
 	m.IncrCounter([]string{telemetry.ServerCA, telemetry.Sign, telemetry.JWTSVID}, 1)
 }
 
+// IncrServerCASignWAGCounter indicate Server CA
+// signed a WAG (Workload Authorization Grant).
+func IncrServerCASignWAGCounter(m telemetry.Metrics) {
+	m.IncrCounter([]string{telemetry.ServerCA, telemetry.Sign, telemetry.WAG}, 1)
+}
+
 // IncrServerCASignX509CACounter indicate Server CA
 // signed an X509 CA SVID.
 func IncrServerCASignX509CACounter(m telemetry.Metrics) {
